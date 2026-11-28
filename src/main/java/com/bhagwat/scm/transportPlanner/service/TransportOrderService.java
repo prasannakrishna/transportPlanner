@@ -139,6 +139,10 @@ public class TransportOrderService {
                 .orElseThrow(() -> new IllegalArgumentException("TO not found: " + toId));
     }
 
+    public List<TransportOrder> getAll() {
+        return toRepo.findAll();
+    }
+
     public List<TransportOrder> getByPlan(String planId) {
         return toRepo.findByPlanId(planId);
     }

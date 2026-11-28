@@ -28,6 +28,12 @@ public class TransportOrderController {
         return ResponseEntity.ok(toService.get(toId));
     }
 
+    /** List all transport orders across all carriers. */
+    @GetMapping
+    public ResponseEntity<List<TransportOrder>> getAll() {
+        return ResponseEntity.ok(toService.getAll());
+    }
+
     @GetMapping("/plan/{planId}")
     public ResponseEntity<List<TransportOrder>> getByPlan(@PathVariable String planId) {
         return ResponseEntity.ok(toService.getByPlan(planId));
