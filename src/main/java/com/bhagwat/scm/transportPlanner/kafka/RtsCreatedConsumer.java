@@ -34,7 +34,9 @@ public class RtsCreatedConsumer {
 
     @KafkaListener(topics = "transport.rts.created", groupId = "transport-planner")
     @SuppressWarnings("unchecked")
-    public void onRtsCreated(Map<String, Object> event) {
+    public void onRtsCreated(String message) {
+        Map<String, Object> event = EventPayload.parse(message);
+        if (event == null) return;
         try {
             String rtsId = (String) event.get("rtsId");
             String carrierId = (String) event.get("carrierId");
@@ -59,7 +61,9 @@ public class RtsCreatedConsumer {
                 planService.autoCreatePlanFromRts(rtsId, carrierId, shipmentType, event);
             }
         } catch (Exception e) {
+            // not swallowed: the container retries, then dead-letters the event (a plan is created once per RTS, so a retry is safe)
             log.error("Error processing rts.created: {}", e.getMessage());
+            throw e;
         }
     }
 }

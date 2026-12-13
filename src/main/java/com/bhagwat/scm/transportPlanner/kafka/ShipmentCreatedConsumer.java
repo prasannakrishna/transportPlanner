@@ -18,7 +18,9 @@ public class ShipmentCreatedConsumer {
     private final TransportOrderService toService;
 
     @KafkaListener(topics = "transport.shipment.created", groupId = "transport-planner")
-    public void onShipmentCreated(Map<String, Object> event) {
+    public void onShipmentCreated(String message) {
+        Map<String, Object> event = EventPayload.parse(message);
+        if (event == null) return;
         try {
             String toId = (String) event.get("toId");
             String tsId = (String) event.get("tsId");

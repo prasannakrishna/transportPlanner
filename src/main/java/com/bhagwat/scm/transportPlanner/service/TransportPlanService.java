@@ -38,12 +38,63 @@ public class TransportPlanService {
     private final TransportOrderRepository transportOrderRepository;
     private final TransportPlanLegRepository transportPlanLegRepository;
 
+    /**
+     * The RTS items of an rts.created event. A weight or volume the event does not give stays null: the plan must not believe an item of unknown weight weighs zero.
+     * Anything that is not a list of objects gives an empty list.
+     */
+    static List<RtsItemSummary> itemsOf(Object raw) {
+        if (!(raw instanceof List<?> list)) return new ArrayList<>();
+        List<RtsItemSummary> out = new ArrayList<>();
+        for (Object o : list) {
+            if (!(o instanceof Map<?, ?> m)) continue;
+            out.add(RtsItemSummary.builder()
+                    .rtsItemId(str(m.get("rtsItemId"))).productId(str(m.get("productId"))).productName(str(m.get("productName"))).skuId(str(m.get("skuId")))
+                    .quantity(decimal(m.get("quantity"))).weightKg(decimal(m.get("weightKg"))).volumeM3(decimal(m.get("volumeM3")))
+                    .packages(m.get("packages") instanceof Number n ? n.intValue() : null).build());
+        }
+        return out;
+    }
+
+    private static String str(Object o) { return o == null ? null : o.toString(); }
+
+    /** A booked date (yyyy-MM-dd, as the booking carries it) as the start of that day: only the date is known, so no time of day is made up. Null when absent or not a date. */
+    static java.time.LocalDateTime dayOf(Object raw) {
+        if (raw == null) return null;
+        try { return java.time.LocalDate.parse(raw.toString().substring(0, Math.min(10, raw.toString().length()))).atStartOfDay(); }
+        catch (java.time.format.DateTimeParseException e) { return null; }
+    }
+
+    /** The plan's dates onto its legs: the first leg is picked up when the plan starts, the last is delivered when it ends. Dates a leg already has are kept. */
+    static void stampLegDates(TransportPlan plan) {
+        if (plan.getLegs() == null || plan.getLegs().isEmpty()) return;
+        TransportPlanLeg first = plan.getLegs().get(0), last = plan.getLegs().get(plan.getLegs().size() - 1);
+        if (first.getPlannedPickupDateTime() == null) first.setPlannedPickupDateTime(plan.getPlannedStartDateTime());
+        if (last.getPlannedDeliveryDateTime() == null) last.setPlannedDeliveryDateTime(plan.getPlannedEndDateTime());
+    }
+
+    private static BigDecimal decimal(Object o) {
+        if (o == null) return null;
+        try { return new BigDecimal(o.toString()); } catch (NumberFormatException e) { return null; }
+    }
+
+    /** A plan for this RTS that is not cancelled. */
+    boolean hasLivePlan(String rtsId) {
+        return planRepository.findByRtsId(rtsId).stream().anyMatch(p -> p.getStatus() != TransportPlanStatus.CANCELLED);
+    }
+
     // ── Plan number generation ────────────────────────────────────────────────
 
+    // not a constructor argument: built from the repository on first use
+    private volatile PlanNumbers planNumbers;
     private String generatePlanNumber() {
-        int year = Year.now().getValue();
-        long count = planRepository.count() + 1;
-        return String.format("TP-%d-%05d", year, count);
+        PlanNumbers n = planNumbers;
+        if (n == null) {
+            synchronized (this) {
+                if (planNumbers == null) planNumbers = new PlanNumbers(planRepository::count, num -> planRepository.findByPlanNumber(num).isPresent());
+                n = planNumbers;
+            }
+        }
+        return n.next();
     }
 
     private String generateConsignmentNumber(int seq) {
@@ -509,6 +560,22 @@ public class TransportPlanService {
         return toResponse(saved);
     }
 
+    /**
+     * Cancels a plan that has not started (DRAFT or PLANNED), so the booking can be planned again. A plan that is ACTIVE has transport orders and a vehicle on it, and a plan that is
+     * COMPLETED or already CANCELLED is finished: those are refused (an IllegalStateException), nothing is changed.
+     */
+    @Transactional
+    public TransportPlanResponse cancelPlan(String planId) {
+        TransportPlan plan = findPlan(planId);
+        if (plan.getStatus() != TransportPlanStatus.DRAFT && plan.getStatus() != TransportPlanStatus.PLANNED) {
+            throw new IllegalStateException("Plan " + plan.getPlanNumber() + " is " + plan.getStatus() + " and can no longer be cancelled; only a DRAFT or PLANNED plan can");
+        }
+        plan.setStatus(TransportPlanStatus.CANCELLED);
+        TransportPlan saved = planRepository.save(plan);
+        kafkaProducer.publishPlanUpdated(planId, Map.of("planId", planId, "status", "CANCELLED"));
+        return toResponse(saved);
+    }
+
     @Transactional
     public TransportPlanResponse completePlan(String planId) {
         TransportPlan plan = findPlan(planId);
@@ -534,6 +601,11 @@ public class TransportPlanService {
     @Transactional
     @SuppressWarnings("unchecked")
     public void autoCreatePlanFromRts(String rtsId, String carrierId, String shipmentTypeStr, Map<String, Object> event) {
+        // rts.created can be delivered more than once (Kafka is at-least-once, and a stored event can be re-sent): one booking is planned once
+        if (hasLivePlan(rtsId)) {
+            log.info("RTS {} already has a plan, not planned again", rtsId);
+            return;
+        }
         try {
             ShipmentType shipmentType = shipmentTypeStr != null
                     ? ShipmentType.valueOf(shipmentTypeStr) : ShipmentType.ORDER_TO_WAREHOUSE;
@@ -551,6 +623,8 @@ public class TransportPlanService {
                     .sellerContractId((String) event.get("sellerContractId"))
                     .sourceLocation(PlanLocationDto.builder()
                             .locationId((String) event.get("orig_location_id"))
+                            .street((String) event.get("orig_street"))
+                            .country((String) event.get("orig_country"))
                             .city((String) event.get("orig_city"))
                             .state((String) event.get("orig_state"))
                             .pincode((String) event.get("orig_pincode"))
@@ -558,14 +632,17 @@ public class TransportPlanService {
                             .build())
                     .destinationLocation(PlanLocationDto.builder()
                             .locationId((String) event.get("dest_location_id"))
+                            .street((String) event.get("dest_street"))
+                            .country((String) event.get("dest_country"))
                             .city((String) event.get("dest_city"))
                             .state((String) event.get("dest_state"))
                             .pincode((String) event.get("dest_pincode"))
-                            .locationType(LocationType.STORE)
+                            .locationType(destinationTypeOf(event.get("destinationLocationType"), shipmentTypeStr))
                             .build())
                     .totalWeightKg(toBigDecimalOrZero(event.get("totalWeightKg")))
                     .totalVolumeM3(toBigDecimalOrZero(event.get("totalVolumeM3")))
                     .totalPackages(event.get("totalPackages") instanceof Number n ? n.intValue() : 0)
+                    .items(itemsOf(event.get("items")))
                     .build();
 
             PlanTypeCostEstimator.PlanTypeSelection selection =
@@ -580,6 +657,8 @@ public class TransportPlanService {
                     .transportMode(TransportMode.ROAD)
                     .loadType(LoadType.LTL)
                     .rtsOrders(List.of(rtsInfo))
+                    .plannedStartDateTime(dayOf(event.get("plannedPickupDate")))
+                    .plannedEndDateTime(dayOf(event.get("plannedDeliveryDate")))
                     .notes("Auto-planned (immediate) | typeSelection: " + selection.getSelectionReason())
                     .build();
             TransportPlanResponse plan = createPlan(req);
@@ -614,6 +693,18 @@ public class TransportPlanService {
         }
     }
 
+    /**
+     * What kind of place the booking delivers to. The booking says so when it knows ({@code destinationLocationType}); stock sent to a warehouse (shipment type ORDER_TO_WAREHOUSE) goes to
+     * a WAREHOUSE, not a store. Everything else keeps the kind this planner has always given an auto-planned destination (STORE).
+     */
+    static LocationType destinationTypeOf(Object declared, String shipmentType) {
+        if (declared != null) {
+            try { return LocationType.valueOf(declared.toString().trim().toUpperCase(java.util.Locale.ROOT)); }
+            catch (IllegalArgumentException ignored) { /* not a kind of place: fall through */ }
+        }
+        return "ORDER_TO_WAREHOUSE".equals(shipmentType) ? LocationType.WAREHOUSE : LocationType.STORE;
+    }
+
     private BigDecimal toBigDecimalOrZero(Object val) {
         if (val == null) return BigDecimal.ZERO;
         if (val instanceof BigDecimal bd) return bd;
@@ -646,8 +737,64 @@ public class TransportPlanService {
             }
             transportPlanLegRepository.save(leg);
             log.info("Milestone {} for tsId={} — leg {} status -> {}", milestone, tsId, leg.getLegId(), newStatus);
+            advanceOrderAndPlan(to, leg, milestone, now);
         }, () -> log.warn("Milestone {} for tsId={} — TransportOrder references missing legId={}",
                 milestone, tsId, to.getLegId()));
+    }
+
+    /**
+     * What a shipment's progress does above its leg: the transport order, the plan's orders and the plan. PICKED starts the plan (the order and the plan record when) and picks its orders;
+     * DELIVERED completes the transport order and delivers the plan's orders, and the PLAN is COMPLETED once every one of its legs is; a failed or returned shipment fails the order and the
+     * plan's orders and leaves the plan for a person (it stays ACTIVE). Before this, a delivery set the leg COMPLETED and nothing above it moved.
+     */
+    void advanceOrderAndPlan(TransportOrder to, TransportPlanLeg leg, String milestone, LocalDateTime now) {
+        TransportPlan plan = to.getPlanId() == null ? null : planRepository.findById(to.getPlanId()).orElse(null);
+        String m = milestone.toUpperCase(java.util.Locale.ROOT);
+        switch (m) {
+            case "PICKED" -> {
+                if (to.getActualPickupDateTime() == null) to.setActualPickupDateTime(now);
+                transportOrderRepository.save(to);
+                if (plan != null) {
+                    if (plan.getActualStartDateTime() == null) plan.setActualStartDateTime(now);
+                    setOrders(plan, PlanOrderStatus.PICKED, PlanOrderStatus.PENDING, PlanOrderStatus.ASSIGNED);
+                    planRepository.save(plan);
+                }
+            }
+            case "DELIVERED" -> {
+                to.setStatus(TransportOrderStatus.COMPLETED);
+                to.setActualDeliveryDateTime(now);
+                transportOrderRepository.save(to);
+                if (plan == null) return;
+                setOrders(plan, PlanOrderStatus.DELIVERED, PlanOrderStatus.PENDING, PlanOrderStatus.ASSIGNED, PlanOrderStatus.PICKED);
+                boolean allDone = plan.getLegs() != null && !plan.getLegs().isEmpty()
+                        && plan.getLegs().stream().allMatch(l -> l.getLegId().equals(leg.getLegId()) ? leg.getStatus() == LegStatus.COMPLETED : l.getStatus() == LegStatus.COMPLETED);
+                if (allDone && plan.getStatus() == TransportPlanStatus.ACTIVE) {
+                    plan.setStatus(TransportPlanStatus.COMPLETED);
+                    plan.setActualEndDateTime(now);
+                    planRepository.save(plan);
+                    kafkaProducer.publishPlanUpdated(plan.getPlanId(), Map.of("planId", plan.getPlanId(), "status", "COMPLETED"));
+                } else {
+                    planRepository.save(plan);
+                }
+            }
+            case "DELIVERY_FAILED", "RETURNED_TO_ORIGIN" -> {
+                to.setStatus(TransportOrderStatus.FAILED);
+                transportOrderRepository.save(to);
+                if (plan != null) {
+                    setOrders(plan, PlanOrderStatus.FAILED, PlanOrderStatus.PENDING, PlanOrderStatus.ASSIGNED, PlanOrderStatus.PICKED);
+                    planRepository.save(plan);
+                }
+            }
+            default -> { }
+        }
+    }
+
+    /** The plan's orders that are in one of the {@code from} states move to {@code to} (an order already further on, or failed, is not pulled back). */
+    private static void setOrders(TransportPlan plan, PlanOrderStatus to, PlanOrderStatus... from) {
+        if (plan.getOrders() == null) return;
+        Set<PlanOrderStatus> allowed = java.util.EnumSet.noneOf(PlanOrderStatus.class);
+        allowed.addAll(java.util.Arrays.asList(from));
+        for (TransportPlanOrder o : plan.getOrders()) if (o.getStatus() == null || allowed.contains(o.getStatus())) o.setStatus(to);
     }
 
     private LegStatus resolveLegStatus(String milestone) {
@@ -762,6 +909,7 @@ public class TransportPlanService {
     }
 
     private TransportPlan savePlan(TransportPlan plan) {
+        stampLegDates(plan);
         // Assign planId so children can reference it
         if (plan.getPlanId() == null) plan.setPlanId(UUID.randomUUID().toString());
         String planId = plan.getPlanId();
@@ -785,17 +933,24 @@ public class TransportPlanService {
     }
 
     private void publishPlan(TransportPlan saved) {
-        List<String> rtsIdList = saved.getRtsIds() != null
+        kafkaProducer.publishPlanCreated(saved.getPlanId(), planCreatedPayload(saved));
+    }
+
+    /**
+     * Payload of transport.plan.created. Built null-safe: Map.of refused it at runtime (planNumber was listed twice,
+     * and any null value throws), which rolled back plan creation.
+     */
+    static Map<String, Object> planCreatedPayload(TransportPlan saved) {
+        List<String> rtsIdList = saved.getRtsIds() != null && !saved.getRtsIds().isBlank()
                 ? Arrays.asList(saved.getRtsIds().split(",")) : List.of();
-        kafkaProducer.publishPlanCreated(saved.getPlanId(), Map.of(
-                "planId", saved.getPlanId(),
-                "planNumber", saved.getPlanNumber(),
-                "planType", saved.getPlanType().name(),
-                "rtsId", saved.getRtsId() != null ? saved.getRtsId() : "",
-                "rtsIds", rtsIdList,
-                "carrierId", saved.getCarrierId() != null ? saved.getCarrierId() : "",
-                "planNumber", saved.getPlanNumber()
-        ));
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("planId", saved.getPlanId());
+        m.put("planNumber", saved.getPlanNumber());
+        m.put("planType", saved.getPlanType() != null ? saved.getPlanType().name() : null);
+        m.put("rtsId", saved.getRtsId() != null ? saved.getRtsId() : "");
+        m.put("rtsIds", rtsIdList);
+        m.put("carrierId", saved.getCarrierId() != null ? saved.getCarrierId() : "");
+        return m;
     }
 
     private TransportPlan findPlan(String planId) {

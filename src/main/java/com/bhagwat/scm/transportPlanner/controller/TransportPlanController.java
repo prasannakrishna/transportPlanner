@@ -57,6 +57,15 @@ public class TransportPlanController {
         return ResponseEntity.ok(planService.activatePlan(planId));
     }
 
+    @PostMapping("/{planId}/cancel")
+    @Operation(summary = "Cancel a plan that has not started (DRAFT or PLANNED); 409 for one that is ACTIVE, COMPLETED or already CANCELLED")
+    public ResponseEntity<?> cancelPlan(@PathVariable String planId) {
+        try {
+            return ResponseEntity.ok(planService.cancelPlan(planId));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(409).body(java.util.Map.of("error", "CANNOT_CANCEL", "message", e.getMessage()));
+        }
+    }
     @PostMapping("/{planId}/complete")
     @Operation(summary = "Mark plan as COMPLETED")
     public ResponseEntity<TransportPlanResponse> completePlan(@PathVariable String planId) {

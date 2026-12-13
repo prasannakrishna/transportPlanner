@@ -12,7 +12,9 @@ public class ShipmentMilestoneConsumer {
     private final TransportPlanService planService;
 
     @KafkaListener(topics = "transport.shipment.milestone", groupId = "transport-planner")
-    public void onMilestone(Map<String, Object> event) {
+    public void onMilestone(String message) {
+        Map<String, Object> event = EventPayload.parse(message);
+        if (event == null) return;
         try {
             String tsId = (String) event.get("tsId");
             String milestone = (String) event.get("milestone");

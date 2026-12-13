@@ -32,7 +32,9 @@ public class HubOutboundReadyConsumer {
     private final HubOperationsCoordinator hubCoordinator;
 
     @KafkaListener(topics = "hub.outbound.ready", groupId = "transport-planner")
-    public void onHubOutboundReady(Map<String, Object> event) {
+    public void onHubOutboundReady(String message) {
+        Map<String, Object> event = EventPayload.parse(message);
+        if (event == null) return;
         try {
             String consignmentId = (String) event.get("consignmentId");
             String outboundLegId = (String) event.get("outboundLegId");

@@ -32,11 +32,18 @@ public class TransportOrderService {
         TransportPlan plan = planRepo.findById(planId)
                 .orElseThrow(() -> new IllegalArgumentException("Plan not found: " + planId));
 
+        // generating twice for one plan (a retry, a second click) must not make a second set of orders for the same legs: the plan's existing orders are returned
+        List<TransportOrder> already = toRepo.findByPlanId(planId);
+        if (!already.isEmpty()) return already;
         List<TransportOrder> orders = new ArrayList<>();
         for (TransportPlanLeg leg : plan.getLegs()) {
             String toNumber = "TO-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
 
+            // The id is fixed here, before the items are built: each item carries its order's id (to_id is NOT NULL on the item, and the order assigns its own id
+            // only when it is saved, which is after the items were already built with a null one).
+            String toId = UUID.randomUUID().toString();
             TransportOrder to = TransportOrder.builder()
+                    .toId(toId)
                     .toNumber(toNumber)
                     .planId(plan.getPlanId())
                     .planNumber(plan.getPlanNumber())
@@ -65,6 +72,7 @@ public class TransportOrderService {
             // Copy plan orders as TO items
             List<TransportOrderItem> items = plan.getOrders().stream().map(po ->
                     TransportOrderItem.builder()
+                            .toId(toId)
                             .rtsId(po.getRtsItemId())
                             .orderNumber(po.getOrderNumber())
                             .skuId(po.getSkuId())
